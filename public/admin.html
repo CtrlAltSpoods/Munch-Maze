@@ -22,8 +22,9 @@
 
   <section class="panel adm-gate" id="gate" hidden>
     <h2>Admins only</h2>
-    <p id="gateMsg">Log in with a Discord account listed in <code>ADMIN_DISCORD_IDS</code>.</p>
-    <a class="discord-btn" href="auth/discord" id="gateLogin">Log in with Discord</a>
+    <p id="gateMsg">Sign in with the passkey of an account listed in <code>ADMIN_ACCOUNTS</code>.</p>
+    <div class="adm-row"><button class="acct-btn" type="button" id="gateLogin">Sign in with a passkey</button><a class="btn" href="./" id="gateGame">Back to the game</a></div>
+    <p class="hint adm-msg" id="gateErr"></p>
   </section>
 
   <div class="adm-grid" id="panels" hidden>
@@ -69,6 +70,7 @@
   </div>
 </main>
 <script src="logo.js"></script>
+<script src="passkey.js"></script>
 <script src="admin.js"></script>
 </body>
 </html>

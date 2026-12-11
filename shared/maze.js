@@ -234,7 +234,7 @@
   // Every 10th level is a boss level: one giant ghost with 3 hits and a few minions.
   const isBossLevel = L => L > 0 && L % 10 === 0;
   const BOSS_HP = 3;
-  // Achievements, earned by players logged in with Discord (shown on their profile card).
+  // Achievements, earned by players signed into an account (shown on their profile card).
   const ACHIEVEMENTS = [
     { id: 'first',     name: 'First Clear',  desc: 'Clear a level' },
     { id: 'level10',   name: 'Ten Down',     desc: 'Clear level 10' },
@@ -253,7 +253,7 @@
     { id: 'plevel10',  name: 'Rising Star',  desc: 'Reach player level 10' },
     { id: 'plevel25',  name: 'Veteran',      desc: 'Reach player level 25' }
   ];
-  /* ---------- player levels (Discord accounts) ----------
+  /* ---------- player levels (accounts) ----------
      XP comes from playing; reaching level n takes 50·n·(n-1) XP in total (level 2 at 100,
      level 10 at 4,500, level 50 at 122,500). Achievements and challenges pay big chunks. */
   const XP = { pellet: 1, ghost: 25, boss: 100, fruit: 50, crate: 20, highfive: 10, revive: 60, clear: L => 100 + 10 * L, ach: 250, daily: 150, weekly: 500 };

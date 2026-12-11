@@ -1,19 +1,19 @@
 'use strict';
 /* Player levels, XP, daily/weekly challenges and cosmetic unlocks (trails, exit effects). */
 const { spawn } = require('child_process');
-const http = require('http');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const M = require('../shared/maze.js');
 const DB = require('../server/db.js');
+const { signUp } = require('./softkey.js');
 
-const PORT = 18000 + Math.floor(Math.random() * 900), FAKE = PORT + 1000;
+const PORT = 18000 + Math.floor(Math.random() * 900);
 const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'mm-prog-'));
 const base = `http://127.0.0.1:${PORT}`;
-let srv, fake;
+let srv;
 const fail = msg => { console.error('FAIL:', msg); cleanup(1); };
-function cleanup(code) { try { srv.kill(); } catch (e) { /* ignore */ } try { fake.close(); } catch (e) { /* ignore */ } fs.rmSync(DATA, { recursive: true, force: true }); process.exit(code); }
+function cleanup(code) { try { srv.kill(); } catch (e) { /* ignore */ } fs.rmSync(DATA, { recursive: true, force: true }); process.exit(code); }
 setTimeout(() => fail('timed out'), 40000);
 
 /* ---------- shared rules ---------- */
@@ -31,7 +31,7 @@ console.log('ok  level curve, unlock rules and challenge picks');
 /* ---------- storage ---------- */
 {
   const db = DB.open(':memory:');
-  const a = db.loginDiscord('100000000000000009', 'Tess');
+  const a = db.createAccount('Tess', 'h-tess', null);
   if (db.getXp(a.uid) !== 0) fail('new accounts start at 0 XP');
   const r = db.addXp(a.uid, 250); if (r.before !== 0 || r.after !== 250) fail('addXp');
   if (db.bumpChallenge(a.uid, 'day:x', 'pellets', 'sum', 600, 1500)) fail('not done yet');
@@ -47,23 +47,7 @@ console.log('ok  level curve, unlock rules and challenge picks');
 console.log('ok  XP and challenge progress are stored');
 
 /* ---------- end to end ---------- */
-const USERS = { alice: { id: '100000000000000001', username: 'alice_d', global_name: 'Alice' } };
-fake = http.createServer((req, res) => {
-  let body = ''; req.on('data', c => body += c); req.on('end', () => {
-    if (req.url === '/oauth2/token') { const f = new URLSearchParams(body); res.end(JSON.stringify({ access_token: 'tok-' + f.get('code'), token_type: 'Bearer' })); return; }
-    if (req.url === '/oauth2/token/revoke') { res.end('{}'); return; }
-    if (req.url === '/users/@me') { const u = USERS[String(req.headers.authorization).replace('Bearer tok-', '')]; res.writeHead(u ? 200 : 401); res.end(JSON.stringify(u || {})); return; }
-    res.writeHead(404); res.end();
-  });
-}).listen(FAKE);
 const get = (p, cookie) => fetch(base + p, { redirect: 'manual', headers: cookie ? { Cookie: cookie } : {} });
-const cookieFrom = (res, name) => { for (const c of res.headers.getSetCookie()) if (c.startsWith(name + '=')) return c.split(';')[0]; return ''; };
-async function login(code) {
-  const start = await get('/auth/discord');
-  const loc = new URL(start.headers.get('location')), st = cookieFrom(start, 'mm_oauth');
-  const cb = await get(`/auth/discord/callback?code=${code}&state=${loc.searchParams.get('state')}`, st);
-  return cookieFrom(cb, 'mm_session');
-}
 function client(join, cookie) {
   return new Promise(res => {
     const c = { msgs: [], last: {} };
@@ -79,11 +63,10 @@ const dayKey = (d = new Date()) => d.getFullYear() + '-' + String(d.getMonth() +
 
 (async () => {
   srv = spawn(process.execPath, [path.join(__dirname, '..', 'server', 'index.js')], {
-    env: { ...process.env, PORT: String(PORT), DATA_DIR: DATA, DISCORD_CLIENT_ID: '424242', DISCORD_CLIENT_SECRET: 'app-secret-0123456789abcdefXYZ',
-      DISCORD_API: `http://127.0.0.1:${FAKE}`, DISCORD_AUTHORIZE: `http://127.0.0.1:${FAKE}/authorize`, TEST_HOOKS: '1' }, stdio: ['ignore', 'pipe', 'inherit'] });
+    env: { ...process.env, PORT: String(PORT), DATA_DIR: DATA, TEST_HOOKS: '1' }, stdio: ['ignore', 'pipe', 'inherit'] });
   await new Promise(r => srv.stdout.on('data', d => { if (/listening/.test(d)) r(); }));
-  const session = await login('alice');
-  if (!session) fail('login');
+  const session = (await signUp(`http://localhost:${PORT}`, 'Alice')).cookie;   // an account with a software passkey
+  if (!session) fail('create account');
 
   // level 1: asking for locked cosmetics gets the defaults
   const a = await client({ nm: 'x', trail: 3, dfx: 2, seed: 'prog-test' }, session);
