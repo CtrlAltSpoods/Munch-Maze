@@ -72,15 +72,22 @@
                   <div class="charname"><span class="k" id="charLabel">Character</span><b id="charName">Shark</b></div>
                 </div>
               </div>
-              <div class="acct" id="acctBox" hidden>
+              <div class="acct" id="acctBox">
                 <div class="acct-out" id="acctOut">
-                  <a class="discord-btn" href="auth/discord" id="loginBtn">Log in with Discord</a>
-                  <span class="hint">Claims your name and keeps your scores. Guests can still play.</span>
+                  <div class="acct-btns">
+                    <button class="acct-btn" type="button" id="createBtn">Create account</button>
+                    <button class="linkbtn" type="button" id="signinBtn">Sign in with a passkey</button>
+                  </div>
+                  <span class="hint" id="acctHint">Claims your name and keeps your scores, XP and unlocks on any device. Your device makes a passkey, so there’s no password. Guests can still play.</span>
                 </div>
                 <div class="acct-in" id="acctIn" hidden>
-                  <span class="acct-who">Logged in · Discord account <span class="acct-id" id="acctId"></span></span>
-                  <button class="linkbtn" type="button" id="logoutBtn">Log out</button>
+                  <span class="acct-who">Signed in · account <span class="acct-id" id="acctId"></span> · <span id="pkCount"></span></span>
+                  <button class="linkbtn" type="button" id="addPkBtn">Add a passkey</button>
+                  <a class="linkbtn" href="admin.html" id="adminLink" hidden>Admin</a>
+                  <button class="linkbtn" type="button" id="logoutBtn">Sign out</button>
                 </div>
+                <p class="hint acct-warn" id="pkNudge" hidden></p>
+                <button class="acct-btn" type="button" id="moveBtn" hidden>Continue on HTTPS</button>
                 <p class="hint acct-msg" id="acctMsg" hidden></p>
               </div>
               <div class="models" id="modelGrid" role="radiogroup" aria-labelledby="charLabel"></div>
@@ -350,6 +357,7 @@
 <script src="logo.js"></script>
 <script src="space.js"></script>
 <script src="models.js"></script>
+<script src="passkey.js"></script>
 <script src="client.js"></script>
 </body>
 </html>

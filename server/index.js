@@ -7,14 +7,15 @@ const M = require('../shared/maze.js');
 const { handleUpgrade } = require('./ws.js');
 const { Game } = require('./game.js');
 const DB = require('./db.js');
+const webauthn = require('./webauthn.js');
 
 /* ---------- configuration (environment variables) ---------- */
 const env = (k, d) => (process.env[k] === undefined || process.env[k] === '' ? d : process.env[k]);
 const bool = v => /^(1|true|yes|on)$/i.test(String(v));
 const TEST_HOOKS = process.env.TEST_HOOKS === '1';   // automated tests only: never set this on a real server
-/* Secrets (the Discord client secret, the webhook URL) come from an environment variable or,
-   better, a file (NAME_FILE, e.g. a Docker secret). Either way they're read once and then
-   removed from the environment, so nothing started later, and no crash dump, can see them. */
+/* Secrets (the webhook URL) come from an environment variable or, better, a file (NAME_FILE,
+   e.g. a Docker secret). Either way they're read once and then removed from the environment,
+   so nothing started later, and no crash dump, can see them. */
 function secret(name) {
   let v = process.env[name] || '';
   const file = process.env[name + '_FILE'];
@@ -47,27 +48,24 @@ const CFG = {
   // Behind a reverse proxy, read the client address and host from X-Forwarded-* headers.
   trustProxy: bool(env('TRUST_PROXY', 'false')),
   testMode: bool(env('TEST_MODE', 'false')),   // hosts get a menu to fire any power-up on demand
-  // Discord login (optional). Create an application at discord.com/developers, add the redirect
-  // <PUBLIC_URL>/auth/discord/callback under OAuth2, and paste its client id and secret here.
-  discordId: String(env('DISCORD_CLIENT_ID', '')).trim(),
-  discordSecret: secret('DISCORD_CLIENT_SECRET'),
-  publicUrl: String(env('PUBLIC_URL', '')).trim().replace(/\/+$/, ''),   // e.g. http://10.0.10.160:8080
-  // Where the client secret is sent. Always Discord itself; only the automated tests may point it at a fake.
-  discordApi: TEST_HOOKS ? String(env('DISCORD_API', 'https://discord.com/api')).replace(/\/+$/, '') : 'https://discord.com/api',
-  discordAuthorize: TEST_HOOKS ? String(env('DISCORD_AUTHORIZE', 'https://discord.com/oauth2/authorize')) : 'https://discord.com/oauth2/authorize',
-  // Admin page (/admin.html): Discord user ids allowed in, comma-separated.
-  adminIds: String(env('ADMIN_DISCORD_IDS', '')).split(',').map(s => s.trim()).filter(s => /^\d{5,25}$/.test(s)),
+  // Accounts use passkeys, which browsers only allow on an HTTPS address with a domain name (or localhost).
+  // PUBLIC_URL pins that address, e.g. https://maze.example.com; without it the request's own address is used.
+  publicUrl: String(env('PUBLIC_URL', '')).trim().replace(/\/+$/, ''),
+  // Passkey domain. Defaults to PUBLIC_URL's (or the page's) domain; a parent domain shares passkeys with sub-domains.
+  rpId: String(env('RP_ID', '')).trim().toLowerCase().replace(/\.$/, ''),
+  // Admin page (/admin.html): account numbers (the #12 under "Your player"), comma-separated.
+  adminAccounts: String(env('ADMIN_ACCOUNTS', '')).split(',').map(s => parseInt(s.trim().replace(/^#/, ''), 10)).filter(n => n > 0),
   // Discord webhook for announcements (new #1 score, level 20+ clears). Can also be set on the admin page.
   webhookUrl: secret('DISCORD_WEBHOOK_URL'),
 };
-if ((process.env.DISCORD_API || process.env.DISCORD_AUTHORIZE) && !TEST_HOOKS) console.warn('[config] DISCORD_API / DISCORD_AUTHORIZE are for automated tests and are ignored');
-delete process.env.DISCORD_API; delete process.env.DISCORD_AUTHORIZE;
-// Discord application ids are numbers; secrets are 32ish URL-safe characters. Anything else is a paste mistake.
-if (CFG.discordId && !/^\d{5,25}$/.test(CFG.discordId)) { console.warn('[config] DISCORD_CLIENT_ID should be the numeric Client ID: Discord login is off'); CFG.discordId = ''; }
-if (CFG.discordSecret && !/^[A-Za-z0-9_-]{16,128}$/.test(CFG.discordSecret)) { console.warn('[config] DISCORD_CLIENT_SECRET doesn’t look like a Discord client secret: Discord login is off'); CFG.discordSecret = ''; }
-if (CFG.discordId && !CFG.discordSecret) console.warn('[config] DISCORD_CLIENT_ID is set without a usable DISCORD_CLIENT_SECRET: Discord login is off');
-if (CFG.publicUrl && !/^https?:\/\/[^\s/?#@]+$/i.test(CFG.publicUrl)) { console.warn('[config] PUBLIC_URL should look like http://10.0.10.160:8080 or https://maze.example.com: ignored'); CFG.publicUrl = ''; }
-const discordOn = () => !!(CFG.discordId && CFG.discordSecret);
+if (CFG.publicUrl && !/^https?:\/\/[^\s/?#@]+$/i.test(CFG.publicUrl)) { console.warn('[config] PUBLIC_URL should look like https://maze.example.com (no path): ignored'); CFG.publicUrl = ''; }
+if (CFG.publicUrl) CFG.publicUrl = new URL(CFG.publicUrl).origin;   // lower case, no default port: compared with the browser's Origin
+if (CFG.rpId && !/^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/.test(CFG.rpId)) { console.warn('[config] RP_ID should be a domain name like example.com: ignored'); CFG.rpId = ''; }
+/* Discord login was replaced by passkeys. Its admin list is still read once, so an older database's
+   admins carry over as account numbers when it's upgraded; the other Discord settings are ignored. */
+const LEGACY_ADMINS = String(process.env.ADMIN_DISCORD_IDS || '').split(',').map(s => s.trim()).filter(Boolean);
+const LEGACY_DISCORD = ['DISCORD_CLIENT_ID', 'DISCORD_CLIENT_SECRET', 'DISCORD_CLIENT_SECRET_FILE', 'ADMIN_DISCORD_IDS'].filter(k => process.env[k]);
+for (const k of ['DISCORD_CLIENT_ID', 'DISCORD_CLIENT_SECRET', 'DISCORD_CLIENT_SECRET_FILE', 'ADMIN_DISCORD_IDS']) delete process.env[k];
 
 const ROOT = path.join(__dirname, '..');
 const PUBLIC = path.join(ROOT, 'public');
@@ -94,8 +92,13 @@ function prepareDataDir() {
 /* ---------- storage: accounts, sessions and high scores in data/munch-maze.db ---------- */
 let db = null;
 function openDb() {
-  try { db = DB.open(DB_FILE); for (const f of [DB_FILE, DB_FILE + '-wal', DB_FILE + '-shm']) try { fs.chmodSync(f, 0o600); } catch (e) { /* not there yet */ } }
+  try { db = DB.open(DB_FILE, { legacyAdmins: LEGACY_ADMINS }); for (const f of [DB_FILE, DB_FILE + '-wal', DB_FILE + '-shm', DB_FILE + '.before-passkeys']) try { fs.chmodSync(f, 0o600); } catch (e) { /* not there yet */ } }
   catch (e) { console.warn('[db] could not open', DB_FILE, '-', e.message, '- keeping everything in memory'); db = DB.open(':memory:'); }
+  if (db.upgraded) {
+    const u = db.upgraded;
+    console.log(`[db] upgraded for passkeys: Discord login removed, ${u.accounts} account${u.accounts === 1 ? '' : 's'} kept with their scores and XP` + (u.backup ? ` (old database copied to ${path.basename(u.backup)})` : ''));
+    if (u.admins.length) console.log(`[db] admins carried over from ADMIN_DISCORD_IDS: account ${u.admins.map(n => '#' + n).join(', ')}`);
+  }
   // bring over the old scores.json once
   try {
     const raw = JSON.parse(fs.readFileSync(SCORES_FILE, 'utf8'));
@@ -119,6 +122,12 @@ function applySettings() {
     const v = db.getSetting(k);
     if (v !== null) CFG[k] = LIVE_SETTINGS[k](v);
   }
+}
+
+/* Admins: the accounts in ADMIN_ACCOUNTS, plus any carried over from the Discord days. */
+function adminUids() {
+  const saved = String(db.getSetting('adminAccounts') || '').split(',').map(Number).filter(n => n > 0);
+  return new Set([...CFG.adminAccounts, ...saved]);
 }
 
 /* ---------- Discord webhook: announce big moments in a channel ---------- */
@@ -344,7 +353,7 @@ function onSocket(ws, ip = '?', account = null) {
       if (account) { const a = db.account(account.uid); if (a) nm = a.name; }
       else if (db.nameOwner(nm)) {
         if (opening) { games.delete(g.gid); if (g.key) byKey.delete(g.key); }
-        ws.send(JSON.stringify({ t: 'error', code: 'name_reserved', msg: '“' + nm + '” belongs to a registered player. Pick another name, or log in with Discord if it’s yours.' }));
+        ws.send(JSON.stringify({ t: 'error', code: 'name_reserved', msg: '“' + nm + '” belongs to a registered player. Pick another name, or sign in with your passkey if it’s yours.' }));
         return;
       }
       const tok0 = typeof m.tok === 'string' ? m.tok.slice(0, 64) : '', rejoining = !!tok0 && [...g.players.values()].some(q => q.token === tok0);
@@ -400,28 +409,21 @@ function sendFile(res, file) {
     res.end(buf);
   });
 }
-/* ---------- Discord login ----------
-   Standard OAuth2 code flow with the "identify" scope only: we learn the Discord user id
-   (and their display name to suggest a starting name), then forget Discord's token. */
+/* ---------- sessions ----------
+   A signed-in browser holds a random session cookie (HttpOnly, SameSite=Lax); the database keeps its hash. */
 function cookies(req) {
   const out = {};
   for (const part of String(req.headers.cookie || '').split(';')) {
     const i = part.indexOf('='); if (i < 0) continue;
-    const k = part.slice(0, i).trim(); if (k) out[k] = decodeURIComponent(part.slice(i + 1).trim());
+    const k = part.slice(0, i).trim(); if (k) try { out[k] = decodeURIComponent(part.slice(i + 1).trim()); } catch (e) { /* ignore */ }
   }
   return out;
 }
 const isHttps = req => (CFG.publicUrl ? CFG.publicUrl.startsWith('https:') : CFG.trustProxy && /^https$/i.test(String(req.headers['x-forwarded-proto'] || '')));
-function setCookie(res, req, name, value, maxAge, cookiePath = '/') {
+function setCookie(res, req, name, value, maxAge, secure = isHttps(req)) {
   const prev = res.getHeader('Set-Cookie') || [];
-  res.setHeader('Set-Cookie', [].concat(prev, `${name}=${encodeURIComponent(value)}; Path=${cookiePath}; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${isHttps(req) ? '; Secure' : ''}`));
+  res.setHeader('Set-Cookie', [].concat(prev, `${name}=${encodeURIComponent(value)}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`));
 }
-function baseUrl(req) {
-  if (CFG.publicUrl) return CFG.publicUrl;
-  return (isHttps(req) ? 'https://' : 'http://') + (requestHost(req) || 'localhost');
-}
-const redirectUri = req => baseUrl(req) + '/auth/discord/callback';
-function redirect(res, to) { res.writeHead(302, { Location: to, 'Cache-Control': 'no-store' }); res.end(); }
 function readBody(req, limit = 2048) {
   return new Promise((resolve, reject) => {
     let size = 0; const parts = [];
@@ -431,41 +433,135 @@ function readBody(req, limit = 2048) {
   });
 }
 const sessionOf = req => { try { return db.sessionUser(cookies(req).mm_session); } catch (e) { return null; } };
-async function discordCallback(req, res, url) {
-  const c = cookies(req), state = url.searchParams.get('state') || '', code = url.searchParams.get('code') || '';
-  setCookie(res, req, 'mm_oauth', '', 0, '/auth');
-  const ok = c.mm_oauth && state && c.mm_oauth.length === state.length && crypto.timingSafeEqual(Buffer.from(c.mm_oauth), Buffer.from(state));
-  if (!ok || !code) return redirect(res, '/?login=' + (url.searchParams.get('error') === 'access_denied' ? 'cancelled' : 'failed'));
-  try {
-    const tok = await fetch(CFG.discordApi + '/oauth2/token', {
-      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ client_id: CFG.discordId, client_secret: CFG.discordSecret, grant_type: 'authorization_code', code: code.slice(0, 200), redirect_uri: redirectUri(req) }),
-      redirect: 'error', signal: AbortSignal.timeout(8000)
-    }).then(r => r.ok ? r.json() : Promise.reject(new Error('token ' + r.status)));
-    if (!tok || typeof tok.access_token !== 'string' || tok.access_token.length > 512) throw new Error('no token');
-    const me = await fetch(CFG.discordApi + '/users/@me', { headers: { Authorization: 'Bearer ' + tok.access_token }, redirect: 'error', signal: AbortSignal.timeout(8000) })
-      .then(r => r.ok ? r.json() : Promise.reject(new Error('user ' + r.status)));
-    // we only needed the id: hand the token straight back
-    fetch(CFG.discordApi + '/oauth2/token/revoke', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ client_id: CFG.discordId, client_secret: CFG.discordSecret, token: tok.access_token }), redirect: 'error', signal: AbortSignal.timeout(8000) }).catch(() => {});
-    if (!/^\d{5,25}$/.test(String(me.id || ''))) throw new Error('no user id');
-    const acct = db.loginDiscord(String(me.id), cleanName(me.global_name || me.username));
-    setCookie(res, req, 'mm_session', db.newSession(acct.uid), db.SESSION_DAYS * 86400);
-    console.log(`[auth] ${acct.created ? 'new account' : 'login'} uid ${acct.uid}`);
-    return redirect(res, '/?login=' + (acct.created ? 'new' : 'ok'));
-  } catch (e) {
-    console.warn('[auth] discord login failed:', logSafe(e.message));
-    return redirect(res, '/?login=failed');
-  }
+/** Sign this browser into an account: a new session cookie, and the old one (if any) ended.
+    Passkeys only work over HTTPS, so a sign-in from an https:// page always gets a Secure cookie. */
+function signIn(req, res, uid) {
+  try { db.endSession(cookies(req).mm_session); } catch (e) { /* ignore */ }
+  setCookie(res, req, 'mm_session', db.newSession(uid), db.SESSION_DAYS * 86400, isHttps(req) || /^https:\/\//i.test(String(req.headers.origin || '')));
 }
-/* ---------- admin page API (Discord ids listed in ADMIN_DISCORD_IDS only) ---------- */
-function adminOf(req) { const me = sessionOf(req); return me && CFG.adminIds.includes(String(me.discordId)) ? me : null; }
+/** The HTTPS address passkeys work at, if the owner set one (PUBLIC_URL). */
+const secureUrl = () => (/^https:\/\//.test(CFG.publicUrl) ? CFG.publicUrl : '');
+/** What the title screen shows about the signed-in player. */
+function meInfo(uid) {
+  const a = db.account(uid), pr = a && db.profile(uid); if (!a) return null;
+  return { uid, name: a.name, cleared: pr.cleared, best: pr.bestLevel, xp: pr.xp, passkeys: db.passkeyCount(uid), admin: adminUids().has(uid) };
+}
+
+/* ---------- passkeys (WebAuthn) ----------
+   Create account: the browser makes a passkey for this site; we keep its public key and make the
+   account (claiming the player's name). Sign in: the passkey signs a fresh challenge. Signed in,
+   "Add a passkey" puts the account on another device or password manager. No passwords anywhere.
+   Browsers only allow passkeys on HTTPS with a domain name (or on localhost). */
+const regPending = new Map();     // challenge -> { challenge, origin, rpId, uid, name, handle, exp }
+const loginPending = new Map();   // challenge -> { challenge, origin, rpId, exp }
+setInterval(() => { const now = Date.now(); for (const m of [regPending, loginPending]) for (const [k, v] of m) if (v.exp < now) m.delete(k); }, 60000).unref();
+const authError = (msg, status = 400) => Object.assign(new Error(msg), { status, expose: true });
+/** Who we are as far as passkeys go: the page's origin and the domain (RP ID). Throws a reason if passkeys can't work here. */
+function relyingParty(req) {
+  let u; try { u = new URL(String(req.headers.origin || '')); } catch (e) { throw authError('Your browser didn’t say which page this came from. Reload and try again.'); }
+  const origin = u.origin;
+  if (CFG.publicUrl) { if (origin !== CFG.publicUrl) throw authError(`Passkeys work at ${CFG.publicUrl} on this server. Open the game there and try again.`); }
+  else if (u.host !== requestHost(req)) throw authError('This address doesn’t match the server. The server owner should set PUBLIC_URL to the game’s HTTPS address.');
+  const local = u.hostname === 'localhost' || u.hostname.endsWith('.localhost');
+  if (u.protocol !== 'https:' && !local) throw authError('Passkeys need an HTTPS address. Ask whoever runs this server to put it behind HTTPS with a domain name.');
+  if (/^[\d.]+$/.test(u.hostname) || u.hostname.startsWith('[')) throw authError('Passkeys need a domain name, not an IP address.');
+  const rpId = CFG.rpId || u.hostname;
+  if (u.hostname !== rpId && !u.hostname.endsWith('.' + rpId)) throw authError('The server’s RP_ID doesn’t match this address.');
+  return { origin, rpId };
+}
+const newChallenge = () => webauthn.b64u.enc(crypto.randomBytes(32));
+const signupLimit = new Map();   // ip -> [times]: each address may create a few accounts an hour
+const SIGNUPS_PER_IP = 10, SIGNUP_WINDOW = 3600e3;
+setInterval(() => { const now = Date.now(); for (const [ip, l] of signupLimit) if (!l.some(t => now - t < SIGNUP_WINDOW)) signupLimit.delete(ip); }, 60000).unref();
+
+async function handleAuth(req, res, p) {
+  const ip = clientIp(req), now = Date.now();
+  let body = {};
+  try { body = JSON.parse((await readBody(req, 16384)) || '{}'); } catch (e) { return json(res, { error: 'Bad request.' }, 400); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, { error: 'Bad request.' }, 400);
+
+  if (p === '/auth/link') {   // a one-time sign-in link from the admin page (or the server log)
+    const uid = db.useSigninLink(String(body.token || ''));
+    if (!uid) return json(res, { error: 'That sign-in link has expired or was already used. Ask the server admin for a new one.' }, 400);
+    signIn(req, res, uid);
+    console.log(`[auth] uid ${uid} signed in with a one-time link`);
+    return json(res, { ok: true, user: meInfo(uid) });
+  }
+  const rp = relyingParty(req);
+
+  if (p === '/auth/passkey/register-options') {   // create an account, or add a passkey to yours
+    const me = sessionOf(req);
+    let uid = 0, name, handle;
+    if (me) { uid = me.uid; name = me.name; handle = db.handleOf(uid); }
+    else {
+      name = stripCtl(body.name).slice(0, 16);
+      if (!name || !DB.nameKey(name)) throw authError('Type the name you want in the name box first.');
+      if (db.nameOwner(name)) throw authError('Someone already has “' + name + '”. Pick another name.', 409);
+      handle = webauthn.b64u.enc(crypto.randomBytes(16));
+    }
+    if (regPending.size > 5000) throw authError('Busy. Try again in a minute.', 429);
+    const challenge = newChallenge();
+    regPending.set(challenge, { challenge, ...rp, uid, name, handle, exp: now + 5 * 60000 });
+    return json(res, {
+      challenge,
+      rp: { name: CFG.serverName || 'Munch Maze', id: rp.rpId },
+      user: { id: handle, name, displayName: name },
+      pubKeyCredParams: [-7, -8, -257].map(alg => ({ type: 'public-key', alg })),
+      timeout: 120000, attestation: 'none',
+      authenticatorSelection: { residentKey: 'required', requireResidentKey: true, userVerification: 'preferred' },
+      excludeCredentials: uid ? db.credentials(uid).map(c => ({ type: 'public-key', id: c.id, transports: c.transports })) : []
+    });
+  }
+  if (p === '/auth/passkey/register') {
+    const ch = webauthn.challengeOf(body), pend = ch && regPending.get(ch);
+    if (ch) regPending.delete(ch);
+    if (!pend || pend.exp < now || pend.origin !== rp.origin) throw authError('That took too long. Try again.');
+    let cred; try { cred = webauthn.verifyRegistration(body, pend); } catch (e) { throw authError('The passkey couldn’t be checked (' + e.message + ').'); }
+    if (db.credential(cred.id)) throw authError('That passkey is already registered here.', 409);
+    if (pend.uid) {   // adding a passkey: still signed into the same account?
+      const me = sessionOf(req);
+      if (!me || me.uid !== pend.uid) throw authError('You’re not signed in any more. Sign in and try again.', 401);
+      db.addCredential(pend.uid, cred);
+      console.log(`[auth] uid ${pend.uid} added a passkey`);
+      return json(res, { ok: true, added: true, user: meInfo(pend.uid) });
+    }
+    const times = (signupLimit.get(ip) || []).filter(t => now - t < SIGNUP_WINDOW);
+    if (times.length >= SIGNUPS_PER_IP) throw authError('Lots of accounts have been made from your address. Try again later.', 429);
+    const made = db.createAccount(pend.name, pend.handle, cred);
+    if (!made.ok) throw authError('Someone took “' + pend.name + '” a moment ago. Pick another name.', 409);
+    times.push(now); signupLimit.set(ip, times);
+    signIn(req, res, made.uid);
+    console.log(`[auth] new account uid ${made.uid}`);
+    return json(res, { ok: true, created: true, user: meInfo(made.uid) });
+  }
+  if (p === '/auth/passkey/login-options') {
+    if (loginPending.size > 5000) throw authError('Busy. Try again in a minute.', 429);
+    const challenge = newChallenge();
+    loginPending.set(challenge, { challenge, ...rp, exp: now + 5 * 60000 });
+    return json(res, { challenge, rpId: rp.rpId, timeout: 120000, userVerification: 'preferred' });
+  }
+  if (p === '/auth/passkey/login') {
+    const ch = webauthn.challengeOf(body), pend = ch && loginPending.get(ch);
+    if (ch) loginPending.delete(ch);
+    if (!pend || pend.exp < now || pend.origin !== rp.origin) throw authError('That took too long. Try again.');
+    const stored = db.credential(String(body.id || ''));
+    if (!stored) throw authError('This passkey isn’t registered on this server (its account may have been deleted).', 404);
+    let signCount; try { signCount = webauthn.verifyAssertion(body, stored, pend); } catch (e) { throw authError('The passkey couldn’t be checked (' + e.message + ').', 401); }
+    db.usedCredential(stored.id, signCount, stored.uid);
+    signIn(req, res, stored.uid);
+    console.log(`[auth] uid ${stored.uid} signed in with a passkey`);
+    return json(res, { ok: true, user: meInfo(stored.uid) });
+  }
+  return json(res, { error: 'not found' }, 404);
+}
+/* ---------- admin page API (accounts listed in ADMIN_ACCOUNTS only) ---------- */
+function adminOf(req) { const me = sessionOf(req); return me && adminUids().has(me.uid) ? me : null; }
 function adminState() {
   return {
     settings: { serverName: CFG.serverName, showLobby: CFG.showLobby, testMode: CFG.testMode, maxPlayersPerMaze: CFG.maxPlayersPerMaze, webhookUrl: CFG.webhookUrl ? CFG.webhookUrl.replace(/\/[\w-]+$/, '/••••••') : '', webhookSet: !!CFG.webhookUrl },
     games: [...games.values()].map(g => ({ id: g.gid, name: g.title || '(opening)', seed: g.seed, level: g.L, mode: g.mode || 'coop', daily: !!g.daily, private: !!g.isPrivate, locked: !!g.pass, phase: g.ph,
       players: [...g.players.values()].map(p => ({ id: p.id, name: p.nm, score: p.sc, lives: p.li, over: !!p.over, uid: p.uid || 0 })) })),
-    accounts: db.listAccounts(200), reserved: db.reservedNames()
+    accounts: db.listAccounts(200).map(a => Object.assign({}, a, { admin: adminUids().has(a.uid) })), reserved: db.reservedNames()
   };
 }
 async function handleAdmin(req, res, p) {
@@ -486,6 +582,13 @@ async function handleAdmin(req, res, p) {
     const r = db.rename(uid, name); if (!r.ok) return json(res, { error: 'That name is taken or reserved.' }, 409);
     for (const g of games.values()) for (const pl of g.players.values()) if (pl.uid === uid) pl.nm = name;
     return json(res, { ok: true, state: adminState() });
+  }
+  if (p === '/api/admin/link') {   // a one-time sign-in link, for a player who lost their passkeys (or never had one)
+    const uid = body.uid | 0, a = db.account(uid);
+    if (!a) return json(res, { error: 'No such account.' }, 404);
+    const token = db.newSigninLink(uid);
+    console.log(`[admin] uid ${me.uid} made a sign-in link for uid ${uid}`);
+    return json(res, { ok: true, path: '#signin=' + token, hours: db.LINK_HOURS, name: a.name });
   }
   if (p === '/api/admin/reserve') {
     const name = stripCtl(body.name).slice(0, 16); if (!name) return json(res, { error: 'Pick a name.' }, 400);
@@ -518,14 +621,21 @@ async function handleApiPost(req, res, p) {
     setCookie(res, req, 'mm_session', '', 0);
     return json(res, { ok: true });
   }
-  if (p === '/api/me/progress') {   // unlocks earned before logging in (browser cookies) move onto the account
-    const me = sessionOf(req); if (!me) return json(res, { error: 'Log in first.' }, 401);
+  if (p === '/api/me/progress') {   // unlocks earned before signing in (browser cookies) move onto the account
+    const me = sessionOf(req); if (!me) return json(res, { error: 'Sign in first.' }, 401);
     let body; try { body = JSON.parse(await readBody(req)); } catch (e) { return json(res, { error: 'Bad request.' }, 400); }
     db.setProgress(me.uid, Math.min(300, body.cleared | 0), Math.min(301, body.best | 0));
     const pr = db.profile(me.uid); return json(res, { cleared: pr.cleared, best: pr.bestLevel });
   }
+  if (p === '/api/me/link') {   // signed in on an address where passkeys can't work (http, an IP): carry the account to the HTTPS one
+    const me = sessionOf(req); if (!me) return json(res, { error: 'Sign in first.' }, 401);
+    if (!secureUrl()) return json(res, { error: 'This server has no HTTPS address set (PUBLIC_URL).' }, 404);
+    const token = db.newSigninLink(me.uid, 1);
+    console.log(`[auth] uid ${me.uid} is moving to ${secureUrl()}`);
+    return json(res, { url: secureUrl() + '/#signin=' + token });
+  }
   if (p === '/api/me/name') {
-    const me = sessionOf(req); if (!me) return json(res, { error: 'Log in first.' }, 401);
+    const me = sessionOf(req); if (!me) return json(res, { error: 'Sign in first.' }, 401);
     if (Date.now() - (renameAt.get(me.uid) || 0) < 3000) return json(res, { error: 'Slow down a moment.' }, 429);
     let body; try { body = JSON.parse(await readBody(req)); } catch (e) { return json(res, { error: 'Bad request.' }, 400); }
     const name = stripCtl(body && body.name).slice(0, 16);
@@ -559,7 +669,7 @@ function securityHeaders(req, res) {
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()');
   if (isHttps(req)) res.setHeader('Strict-Transport-Security', 'max-age=15552000');
 }
-/* Per-address request budgets for the API and the Discord login (the page and its files are free). */
+/* Per-address request budgets for the API and signing in (the page and its files are free). */
 const httpHits = new Map();   // 'kind|ip' -> { n, since }
 function overBudget(kind, ip, max, windowMs = 60000) {
   const k = kind + '|' + ip, now = Date.now(); let h = httpHits.get(k);
@@ -568,6 +678,7 @@ function overBudget(kind, ip, max, windowMs = 60000) {
 }
 setInterval(() => { const now = Date.now(); for (const [k, h] of httpHits) if (now - h.since > 120000) httpHits.delete(k); }, 60000).unref();
 const isJson = req => /^application\/json\s*(;|$)/i.test(String(req.headers['content-type'] || ''));
+let warnedProxy = false;
 
 const server = http.createServer((req, res) => {
   securityHeaders(req, res);
@@ -576,7 +687,11 @@ const server = http.createServer((req, res) => {
   const p = url.pathname;
   if (p.length > 512) { res.writeHead(414); res.end(); return; }
   const ip = clientIp(req);
-  if ((p.startsWith('/api/') && overBudget('api', ip, 240)) || (p.startsWith('/auth/') && overBudget('auth', ip, 20))) {
+  if (!CFG.trustProxy && req.headers['x-forwarded-for'] && !warnedProxy) {   // every player would share the proxy's address
+    warnedProxy = true;
+    console.warn('[config] requests are arriving through a reverse proxy but TRUST_PROXY is off, so every player shares one address for the per-address limits (connections, mazes, sign-ins). Set TRUST_PROXY=true.');
+  }
+  if ((p.startsWith('/api/') && overBudget('api', ip, 240)) || (p.startsWith('/auth/') && overBudget('auth', ip, 40))) {
     res.writeHead(429, { 'Retry-After': '60', 'Content-Type': 'text/plain' }); res.end('Too many requests. Wait a minute.'); return;
   }
   // POSTs carry JSON (except logging out), so another site's plain form can't send them
@@ -585,23 +700,20 @@ const server = http.createServer((req, res) => {
     if (!originAllowed(req)) return json(res, { error: 'forbidden' }, 403);
     handleAdmin(req, res, p).catch(e => { console.warn('[admin]', e.message); json(res, { error: 'failed' }, 500); }); return;
   }
-  if (req.method === 'POST' && (p === '/auth/logout' || p === '/api/me/name' || p === '/api/me/progress')) { handleApiPost(req, res, p).catch(() => json(res, { error: 'failed' }, 500)); return; }
+  if (req.method === 'POST' && (p === '/auth/logout' || p === '/api/me/name' || p === '/api/me/progress' || p === '/api/me/link')) { handleApiPost(req, res, p).catch(() => json(res, { error: 'failed' }, 500)); return; }
+  if (req.method === 'POST' && (p === '/auth/link' || p.startsWith('/auth/passkey/'))) {
+    if (!originAllowed(req)) return json(res, { error: 'forbidden' }, 403);
+    handleAuth(req, res, p).catch(e => {
+      if (!e.expose) console.warn('[auth]', logSafe(e.message, 200));
+      json(res, { error: e.expose ? e.message : 'Something went wrong. Try again.' }, e.expose ? e.status : 500);
+    });
+    return;
+  }
   if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); res.end(); return; }
-  if (p === '/api/me') { const me = sessionOf(req), pr = me ? db.profile(me.uid) : null; return json(res, { discord: discordOn(), user: me ? { uid: me.uid, name: me.name, cleared: pr ? pr.cleared : 0, best: pr ? pr.bestLevel : 0, xp: pr ? pr.xp : 0 } : null }); }
+  if (p === '/api/me') { const me = sessionOf(req); return json(res, { user: me ? meInfo(me.uid) : null }); }
   if (p === '/api/challenges') { const me = sessionOf(req); let st = null; try { st = challengeState(me ? me.uid : 0); } catch (e) { /* ignore */ } return st ? json(res, Object.assign(st, { loggedIn: !!me })) : json(res, { error: 'failed' }, 500); }
-  if (p === '/auth/discord') {
-    if (!discordOn()) { res.writeHead(404); res.end(); return; }
-    const state = crypto.randomBytes(16).toString('base64url');
-    setCookie(res, req, 'mm_oauth', state, 600, '/auth');
-    const q = new URLSearchParams({ client_id: CFG.discordId, response_type: 'code', redirect_uri: redirectUri(req), scope: 'identify', state, prompt: 'none' });
-    return redirect(res, CFG.discordAuthorize + '?' + q);
-  }
-  if (p === '/auth/discord/callback') {
-    if (!discordOn()) { res.writeHead(404); res.end(); return; }
-    discordCallback(req, res, url); return;
-  }
   if (p === '/healthz') return json(res, { ok: true, mazes: games.size, players: [...games.values()].reduce((n, g) => n + g.players.size, 0) });
-  if (p === '/api/info') return json(res, { name: CFG.serverName, lobby: CFG.showLobby, defaultSeed: CFG.defaultSeed, maxPlayersPerMaze: CFG.maxPlayersPerMaze });
+  if (p === '/api/info') return json(res, { name: CFG.serverName, lobby: CFG.showLobby, defaultSeed: CFG.defaultSeed, maxPlayersPerMaze: CFG.maxPlayersPerMaze, secureUrl: secureUrl() });
   if (p === '/api/games') {
     if (!CFG.showLobby) return json(res, []);
     const list = [...games.values()].filter(g => g.players.size && !g.isPrivate).map(g => ({ id: g.gid, name: g.title || 'Unnamed maze', players: g.players.size, level: g.L, lobby: g.ph === 3, locked: !!g.pass, mode: g.mode || 'coop', daily: !!g.daily }))
@@ -612,7 +724,7 @@ const server = http.createServer((req, res) => {
     const which = url.searchParams.get('board'), board = which === 'week' ? 'week:' + weekKey() : which === 'day' ? 'day:' + dayKey() : '';
     let top = []; try { top = db.topScores(10, board); } catch (e) { /* ignore */ } return json(res, top);
   }
-  if (p === '/api/admin/state') { const me = adminOf(req); return me ? json(res, adminState()) : json(res, { error: 'Admins only.', loggedIn: !!sessionOf(req), discord: discordOn() }, 403); }
+  if (p === '/api/admin/state') { const me = adminOf(req), who = me || sessionOf(req); return me ? json(res, adminState()) : json(res, { error: 'Admins only.', loggedIn: !!who, user: who ? { uid: who.uid, name: who.name } : null }, 403); }
   if (p === '/api/profile') {
     let pr = null; try { pr = db.profile(parseInt(url.searchParams.get('uid'), 10) || 0); } catch (e) { /* ignore */ }
     return pr ? json(res, pr) : json(res, { error: 'not found' }, 404);
@@ -652,6 +764,7 @@ function originAllowed(req) {
   if (CFG.allowedOrigins.includes('*')) return true;
   let u; try { u = new URL(origin); } catch (e) { return false; }
   if (u.host.toLowerCase() === requestHost(req)) return true;
+  if (CFG.publicUrl && u.origin.toLowerCase() === CFG.publicUrl) return true;   // the game's own address, even if a proxy rewrites Host
   return CFG.allowedOrigins.includes(u.origin.toLowerCase());
 }
 const perIp = new Map(); // ip -> open game connections
@@ -677,7 +790,7 @@ server.on('upgrade', (req, sock) => {
       const n = (perIp.get(ip) || 1) - 1;
       if (n > 0) perIp.set(ip, n); else perIp.delete(ip);
     });
-    onSocket(ws, ip, sessionOf(req));   // logged in with Discord? (session cookie on the upgrade)
+    onSocket(ws, ip, sessionOf(req));   // signed in? (session cookie on the upgrade)
   });
 });
 
@@ -691,8 +804,18 @@ openDb();
 server.listen(CFG.port, () => console.log(`[boot] ${CFG.serverName} listening on :${CFG.port} (tick ${CFG.tickRate}/s, lobby ${CFG.showLobby ? 'on' : 'off'}${CFG.testMode ? ', TEST MODE' : ''})`));
 
 if (TEST_HOOKS) console.warn('[boot] TEST_HOOKS=1: test cheats are ON. This is for automated tests only; never set it on a real server.');
-if (discordOn() && !CFG.publicUrl) console.warn('[boot] Discord login is on but PUBLIC_URL is not set: set it to the address players use, so the login redirect can’t be steered by a forged Host header.');
-if (discordOn()) console.log(`[boot] Discord login on (client id ${CFG.discordId}; secret loaded, ${CFG.discordSecret.length} characters)`);
+if (LEGACY_DISCORD.length) console.warn(`[config] Discord login has been replaced by passkeys: ${LEGACY_DISCORD.join(', ')} ${LEGACY_DISCORD.length === 1 ? 'is' : 'are'} no longer used and can be removed. Admins are set with ADMIN_ACCOUNTS (account numbers).`);
+if (CFG.publicUrl && !/^https:|^http:\/\/(?:[^/]*\.)?localhost(?::\d+)?$/.test(CFG.publicUrl)) console.warn(`[config] PUBLIC_URL is ${CFG.publicUrl}: passkey accounts only work on an https:// address with a domain name`);
+bootLinks();
+/* An admin account with no passkey (new, or carried over from Discord) gets a one-time sign-in link
+   in the log, so the owner can get in and add one. Links work once and expire after a day. */
+function bootLinks() {
+  for (const uid of adminUids()) {
+    const a = db.account(uid); if (!a || db.passkeyCount(uid)) continue;
+    const token = db.newSigninLink(uid), where = CFG.publicUrl || 'https://<your game address>';
+    console.log(`[admin] Account #${uid} (${logSafe(a.name, 16)}) is an admin with no passkey yet. To sign in and add one, open this link (once, within ${db.LINK_HOURS} hours):\n[admin]   ${where}/#signin=${token}`);
+  }
+}
 process.on('unhandledRejection', e => console.error('[error] unhandled rejection:', logSafe((e && (e.stack || e.message)) || e, 600)));
 
 function shutdown() {

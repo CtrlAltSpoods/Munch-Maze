@@ -19,21 +19,19 @@ services:
       ALLOWED_ORIGINS: ""           # other sites allowed to connect, comma-separated
       TRUST_PROXY: "false"          # true when behind a reverse proxy
       TEST_MODE: "false"            # true gives hosts a menu to fire any power-up
-      # Discord login (optional): see README "Discord accounts"
-      PUBLIC_URL: ""                # e.g. http://10.0.10.160:8080
-      DISCORD_CLIENT_ID: ""
-      DISCORD_CLIENT_SECRET: ""     # or keep it out of the container config: see the secrets example below
-      ADMIN_DISCORD_IDS: ""        # your Discord user id(s), for /admin.html
-      DISCORD_WEBHOOK_URL: ""      # optional: announce new #1 scores and level 20+ clears
+      # Accounts use passkeys, which need HTTPS with a domain name: see README "Accounts (passkeys)"
+      PUBLIC_URL: ""                # your HTTPS address, e.g. https://maze.example.com
+      ADMIN_ACCOUNTS: ""            # account number(s) allowed into /admin.html, e.g. 1
+      DISCORD_WEBHOOK_URL: ""       # optional: announce new #1 scores and level 20+ clears in a Discord channel
       TZ: "Australia/Adelaide"      # weekly/daily leaderboards follow this
       PUID: "1000"
       PGID: "1000"
     restart: unless-stopped
-    # Safer for the Discord client secret: a file only you can read, mounted as a Docker secret.
-    # Uncomment these and the top-level "secrets:" block, and leave DISCORD_CLIENT_SECRET empty.
+    # Safer for the webhook URL: a file only you can read, mounted as a Docker secret.
+    # Uncomment these and the top-level "secrets:" block, and leave DISCORD_WEBHOOK_URL empty.
     # environment:
-    #   DISCORD_CLIENT_SECRET_FILE: /run/secrets/discord_client_secret
-    # secrets: [discord_client_secret]
+    #   DISCORD_WEBHOOK_URL_FILE: /run/secrets/discord_webhook_url
+    # secrets: [discord_webhook_url]
 # secrets:
-#   discord_client_secret:
-#     file: ./discord_client_secret.txt
+#   discord_webhook_url:
+#     file: ./discord_webhook_url.txt

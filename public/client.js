@@ -692,13 +692,13 @@ function toast(title, text, kind = '') {
 }
 
 /* ---------- player level, trails and exit effects ----------
-   XP is earned by accounts (logged in with Discord); the server checks unlocks when you join. */
-const PROG = { discord: false };
+   XP is earned by accounts (passkey sign-in); the server checks unlocks when you join. */
+const PROG = { on: false };
 const myLevel = () => (ME.user ? M.playerLevel(ME.user.xp | 0) : 0);
 S.trail = Math.max(0, parseInt(store.get('mm.trail'), 10) || 0); S.dfx = Math.max(0, parseInt(store.get('mm.dfx'), 10) || 0);
 function showLevel() {
-  $('progBox').hidden = !PROG.discord;
-  if (!PROG.discord) return;
+  $('progBox').hidden = !PROG.on;
+  if (!PROG.on) return;
   const lv = myLevel(), xp = ME.user ? ME.user.xp | 0 : 0;
   setTxt('plvBadge', lv || '–'); $('plvBadge').classList.toggle('guest', !ME.user);
   if (!ME.user) { setTxt('plvName', 'Guest'); setTxt('xpTxt', ''); $('xpFill').style.width = '0%'; }
@@ -709,7 +709,7 @@ function showLevel() {
     $('xpFill').style.width = (k * 100).toFixed(1) + '%'; $('xpBar').setAttribute('aria-valuenow', String(Math.round(k * 100)));
   }
   const next = [...M.TRAILS, ...M.DEATHFX].filter(c => c.at > lv).sort((x, y) => x.at - y.at)[0];
-  setTxt('progHint', !ME.user ? 'Log in with Discord to earn XP from every game, level up and unlock trails and exit effects.'
+  setTxt('progHint', !ME.user ? 'Create an account (or sign in) to earn XP from every game, level up and unlock trails and exit effects.'
     : next ? 'Next unlock at level ' + next.at + ': ' + next.name + '. Achievements and challenges give big XP boosts.' : 'Everything unlocked. Show it off.');
   if (buildCosmetics.lv !== lv) buildCosmetics();
 }
@@ -749,11 +749,11 @@ async function loadChallenges() {
       li.append(top, bar, n); ul.appendChild(li);
     }
   }
-  setTxt('chalHint', st.loggedIn ? 'Everyone on this server gets the same challenges. Finish one for bonus XP.' : 'Log in with Discord to track your progress and earn XP. Everyone gets the same challenges.');
+  setTxt('chalHint', st.loggedIn ? 'Everyone on this server gets the same challenges. Finish one for bonus XP.' : 'Create an account (or sign in) to track your progress and earn XP. Everyone gets the same challenges.');
 }
 setInterval(() => { if (!S.inGame && !$('paneChal').hidden) loadChallenges(); }, 15000);
 
-/** Blue verified tick for names claimed by a Discord account. */
+/** Blue verified tick for names claimed by an account. */
 const BADGE_PATH = (() => {   // a 12-point scalloped rosette
   let d = ''; for (let i = 0; i < 24; i++) { const a = (i / 24) * Math.PI * 2 - Math.PI / 2, r = i % 2 ? 9.2 : 11.6; d += (i ? 'L' : 'M') + (12 + Math.cos(a) * r).toFixed(2) + ' ' + (12 + Math.sin(a) * r).toFixed(2); }
   return d + 'Z';
@@ -763,17 +763,33 @@ function verifiedBadge() {
   s.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + BADGE_PATH + '" fill="#1d9bf0" stroke="#1d9bf0" stroke-width="1.6" stroke-linejoin="round"/><path d="M7.4 12.4l3.1 3.1 6.1-6.6" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   return s;
 }
-/* ---------- Discord accounts ----------
-   Logged in, your name box edits your account name (saved when you leave the box or
-   press Enter) and your scores follow you whatever you're called. */
-const ME = { user: null, saved: '' };
+/* ---------- accounts (passkeys) ----------
+   Create account makes a passkey on this device and claims the name in the name box. Signed in,
+   your name box edits your account name (saved when you leave the box or press Enter) and your
+   scores follow you whatever you're called. */
+const ME = { user: null, saved: '', busy: false, secureUrl: '' };   // secureUrl: the server's HTTPS address, if it has one
 function acctMsg(text, bad) { const el = $('acctMsg'); el.hidden = !text; el.textContent = text || ''; el.classList.toggle('bad', !!bad); }
 function showAccount(me) {
   ME.user = me && me.user ? me.user : null;
-  $('acctBox').hidden = !(me && me.discord);
+  const why = Passkey.blocked();
   $('acctOut').hidden = !!ME.user; $('acctIn').hidden = !ME.user;
+  for (const b of ['createBtn', 'signinBtn', 'addPkBtn']) $(b).disabled = !!why || ME.busy;
+  setTxt('acctHint', why ? why + (ME.secureUrl ? ' They work at ' + ME.secureUrl + '.' : '') : 'Claims your name and keeps your scores, XP and unlocks on any device. Your device makes a passkey, so there’s no password. Guests can still play.');
+  $('acctHint').classList.toggle('bad', !!why);
+  $('pkNudge').hidden = true; $('moveBtn').hidden = true;
   if (ME.user) {
+    const n = ME.user.passkeys | 0;
     $('acctId').textContent = '#' + ME.user.uid;
+    setTxt('pkCount', n ? n + (n === 1 ? ' passkey' : ' passkeys') : 'no passkey yet');
+    $('adminLink').hidden = !ME.user.admin;
+    $('addPkBtn').classList.toggle('urgent', !n && !why);
+    if (!n) {
+      $('pkNudge').hidden = false;
+      setTxt('pkNudge', !why ? 'This account has no passkey yet. Add one now, or you won’t be able to sign back in once this session ends.'
+        : ME.secureUrl ? 'This account has no passkey yet, and passkeys don’t work on this address. Continue on ' + ME.secureUrl + ' to add one: you’ll stay signed in.'
+        : 'This account has no passkey yet. ' + why);
+      $('moveBtn').hidden = !why || !ME.secureUrl;
+    }
     $('nameIn').value = ME.saved = ME.user.name; store.set('mm.name', ME.user.name);
     $('nameIn').title = 'Your account name. Change it here; your scores stay with you.';
     // unlocks follow the account: take the best of this browser and the account, and save it back
@@ -781,7 +797,7 @@ function showAccount(me) {
     if (clearedLevel > (ME.user.cleared | 0) || bestLevel > (ME.user.best | 0))
       fetch('api/me/progress', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cleared: clearedLevel, best: bestLevel }) }).catch(() => {});
   } else $('nameIn').title = '';
-  PROG.discord = !!(me && me.discord); showLevel(); buildCosmetics();
+  PROG.on = !!ME.user || !why; showLevel(); buildCosmetics();
 }
 async function saveAccountName() {
   if (!ME.user) return;
@@ -796,25 +812,59 @@ async function saveAccountName() {
     refreshLobby();
   } catch (e) { acctMsg('Couldn’t reach the server.', true); }
 }
+/** Runs one passkey step with the buttons locked, so a second click can't start another prompt. */
+async function passkeyStep(prompt, run) {
+  if (ME.busy) return;
+  ME.busy = true; showAccount({ user: ME.user }); acctMsg(prompt);
+  try { await run(); }
+  catch (e) { acctMsg(Passkey.errorText(e), true); }
+  finally { ME.busy = false; showAccount({ user: ME.user }); }
+}
 $('nameIn').addEventListener('change', saveAccountName);
 $('nameIn').addEventListener('keydown', e => { if (e.key === 'Enter' && ME.user && $('nameIn').value.trim() !== ME.saved) { e.preventDefault(); saveAccountName(); } });
-$('loginBtn').addEventListener('click', () => { try { sessionStorage.setItem('mm.afterLogin', location.hash); } catch (e) { /* ignore */ } });
-$('logoutBtn').addEventListener('click', async () => {
-  try { await fetch('auth/logout', { method: 'POST' }); } catch (e) { /* ignore */ }
-  showAccount({ discord: true, user: null }); acctMsg('Logged out. You’re playing as a guest.');
+$('createBtn').addEventListener('click', () => {
+  const name = $('nameIn').value.trim();
+  if (!name) { $('nameIn').focus(); acctMsg('Type the name you want in the name box first: your account claims it.', true); return; }
+  passkeyStep('Follow your browser’s passkey prompt to create the account…', async () => {
+    const r = await Passkey.create(name);
+    ME.user = r.user; acctMsg('Account created. “' + r.user.name + '” is yours now: nobody else can play as it.');
+    refreshLobby();
+  });
 });
-getJSON('api/me').then(showAccount).catch(() => {});
-{ // back from Discord: say how it went, tidy the address bar, and restore any invite link
-  const q = new URLSearchParams(location.search), how = q.get('login');
-  if (how) {
-    let back = ''; try { back = sessionStorage.getItem('mm.afterLogin') || ''; sessionStorage.removeItem('mm.afterLogin'); } catch (e) { /* ignore */ }
-    try { history.replaceState(null, '', location.pathname + back); } catch (e) { /* ignore */ }
-    const msgs = { ok: 'Logged in with Discord.', new: 'Account created. Pick your name above: it’s yours now.', cancelled: 'Discord login cancelled.', failed: 'Discord login didn’t work. Try again?' };
-    setTimeout(() => acctMsg(msgs[how] || '', how === 'failed'), 50);
-  }
+$('signinBtn').addEventListener('click', () => passkeyStep('Pick your passkey…', async () => {
+  const r = await Passkey.signIn();
+  ME.user = r.user; acctMsg('Signed in as ' + r.user.name + '.');
+}));
+$('addPkBtn').addEventListener('click', () => passkeyStep('Follow your browser’s prompt. To use another phone or a password manager, pick it there.', async () => {
+  const r = await Passkey.create();
+  ME.user = r.user; acctMsg('Passkey added. You can sign in with it from now on.');
+}));
+$('moveBtn').addEventListener('click', async () => {   // carry this sign-in over to the HTTPS address
+  try {
+    const r = await fetch('api/me/link', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.url) throw new Error(j.error || 'Couldn’t make the link.');
+    location.href = j.url;
+  } catch (e) { acctMsg(e.message, true); }
+});
+$('logoutBtn').addEventListener('click', async () => {
+  if (ME.user && !(ME.user.passkeys | 0) && !confirm('This account has no passkey yet, so you won’t be able to sign back in. Sign out anyway?')) return;
+  try { await Passkey.signOut(); } catch (e) { /* ignore */ }
+  showAccount({ user: null }); acctMsg('Signed out. You’re playing as a guest.');
+});
+{ // a one-time sign-in link from the server admin (#signin=…): use it, and take it out of the address bar
+  const link = /^#signin=([\w-]{20,100})$/.exec(location.hash);
+  if (link) {
+    try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ }
+    Passkey.useLink(link[1]).then(r => {
+      showAccount(r);
+      acctMsg('Signed in as ' + r.user.name + ' with a one-time link.' + (r.user.passkeys ? '' : ' Add a passkey below so you can sign in again later.'));
+    }).catch(e => { getJSON('api/me').then(showAccount).catch(() => {}); acctMsg(e.message, true); });
+  } else getJSON('api/me').then(showAccount).catch(() => showAccount(null));
 }
 getJSON('api/info').then(info => {
   lobbyOn = !!info.lobby;
+  if (info.secureUrl && info.secureUrl !== location.origin) { ME.secureUrl = info.secureUrl; showAccount({ user: ME.user }); }
   if (!lobbyOn) { const g = $('games'); g.textContent = ''; const d = document.createElement('div'); d.className = 'empty'; const t = document.createElement('b'); t.textContent = 'This server keeps its mazes unlisted.'; const h = document.createElement('span'); h.textContent = 'Ask a friend for their invite link or seed, or start your own.'; d.append(t, h); g.appendChild(d); document.querySelector('#paneJoin .live').hidden = true; $('gameCount').hidden = true; if (!S.tabPicked) setTab('new'); }
   if (info.name && info.name !== 'Munch Maze') document.title = info.name + ' · Munch Maze';
   if (info.defaultSeed && !$('seedIn').value) $('seedIn').placeholder = 'Leave blank for ' + info.defaultSeed;

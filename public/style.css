@@ -638,21 +638,31 @@ input[type=range]{accent-color:var(--pink)}
 .pane.create{border-top:0;padding-top:0}
 @media (min-width:861px) and (max-height:800px){ .start-head .biglogo .logo-mark{height:92px} .start-head .biglogo{font-size:34px} .title{gap:16px} #startOv{padding-top:16px} }
 
-/* Discord account box on the title screen */
-.acct{display:flex;flex-direction:column;gap:6px;padding:10px 12px;background:rgba(88,101,242,.08);border:1px solid rgba(88,101,242,.35);
+/* account box on the title screen (passkeys) */
+.acct{display:flex;flex-direction:column;gap:6px;padding:10px 12px;background:rgba(0,240,255,.05);border:1px solid rgba(0,240,255,.28);
   clip-path:polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px)}
 .acct-out,.acct-in{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.acct-btns{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.acct .linkbtn{align-self:center}
 .acct-out .hint{margin:0;flex:1;min-width:160px}
-.discord-btn{display:inline-flex;align-items:center;gap:8px;padding:9px 14px;background:#5865f2;color:#fff;text-decoration:none;
-  font-family:var(--display);font-weight:700;letter-spacing:.08em;text-transform:uppercase;font-size:12px;
+.acct-out .hint.bad{color:#ffb86b}
+.acct-btn{display:inline-flex;align-items:center;gap:8px;padding:9px 14px;background:var(--accent);color:var(--ink);border:0;text-decoration:none;
+  font-family:var(--display);font-weight:700;letter-spacing:.08em;text-transform:uppercase;font-size:12px;cursor:pointer;
   clip-path:polygon(0 0,calc(100% - 8px) 0,100% 8px,100% 100%,8px 100%,0 calc(100% - 8px));transition:background .12s}
-.discord-btn:hover{background:#7983f5}
+.acct-btn::before{content:"";width:14px;height:14px;flex:none;background:currentColor;
+  -webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='8' cy='12' r='5' fill='none' stroke='black' stroke-width='3'/%3E%3Cpath d='M13 12h9m-3 0v4m-3-4v3' stroke='black' stroke-width='3' fill='none' stroke-linecap='round'/%3E%3C/svg%3E") center/contain no-repeat;
+  mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='8' cy='12' r='5' fill='none' stroke='black' stroke-width='3'/%3E%3Cpath d='M13 12h9m-3 0v4m-3-4v3' stroke='black' stroke-width='3' fill='none' stroke-linecap='round'/%3E%3C/svg%3E") center/contain no-repeat}
+.acct-btn:hover:not(:disabled){background:var(--cyan)}
+.acct-btn:disabled,.acct .linkbtn:disabled{opacity:.45;cursor:not-allowed}
+.acct .linkbtn.urgent{color:var(--ink);background:var(--accent);text-decoration:none;padding:3px 8px;font-weight:600}
 .acct-who{font-size:12px;color:#c9cdfb;flex:1}
 .acct-id{font-family:var(--arcade);font-size:11px;color:var(--muted)}
 .acct-msg{margin:0;color:#3dffa0}
 .acct-msg.bad{color:#ff8fa6}
+.acct-warn{margin:0;color:#ffb86b}
+.acct > .acct-btn{align-self:flex-start}
 
-/* blue verified tick for names claimed by a Discord account */
+/* blue verified tick for names claimed by an account */
 .verified{display:inline-block;width:14px;height:14px;margin-left:5px;vertical-align:-2px;flex:none;filter:drop-shadow(0 0 4px rgba(29,155,240,.55))}
 .verified svg{display:block;width:100%;height:100%}
 .lvstats .verified{margin-left:2px}

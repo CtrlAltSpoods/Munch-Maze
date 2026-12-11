@@ -1,4 +1,4 @@
-/* Munch Maze admin page: live mazes (kick), settings, accounts (rename), reserved names, score resets. */
+/* Munch Maze admin page: live mazes (kick), settings, accounts (rename, sign-in links), reserved names, score resets. */
 (function () {
 'use strict';
 const $ = id => document.getElementById(id);
@@ -17,9 +17,9 @@ async function load() {
   try { state = await api('api/admin/state'); render(); }
   catch (e) {
     $('panels').hidden = true; $('gate').hidden = false;
-    const b = e.body || {};
-    if (b.discord === false) { $('gateMsg').textContent = 'Discord login isn’t set up on this server yet (DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET).'; $('gateLogin').hidden = true; }
-    else if (b.loggedIn) { $('gateMsg').textContent = 'You’re logged in, but your Discord account isn’t in ADMIN_DISCORD_IDS.'; $('gateLogin').hidden = true; }
+    const b = e.body || {}, why = Passkey.blocked();
+    if (b.user) { $('gateMsg').textContent = 'You’re signed in as ' + b.user.name + ' (account #' + b.user.uid + '), but that account isn’t an admin. Add #' + b.user.uid + ' to ADMIN_ACCOUNTS on the server.'; $('gateLogin').hidden = true; }
+    else if (why) { $('gateMsg').textContent = why; $('gateLogin').hidden = true; }
   }
 }
 
@@ -60,16 +60,27 @@ function render() {
   // accounts
   const al = $('accounts'); al.textContent = '';
   $('acctCount').textContent = state.accounts.length + (state.accounts.length === 1 ? ' account' : ' accounts');
-  if (!state.accounts.length) al.appendChild(el('p', 'hint', 'Nobody has logged in with Discord yet.'));
+  if (!state.accounts.length) al.appendChild(el('p', 'hint', 'Nobody has made an account yet.'));
   for (const a of state.accounts) {
-    const row = el('div', 'adm-acct');
-    row.append(el('b', '', a.name + ' ✓'), el('span', 'hint', '#' + a.uid + ' · ' + (a.games | 0) + ' games · best ' + (a.best | 0).toLocaleString() + ' · seen ' + new Date(a.lastLogin).toLocaleDateString()));
+    const row = el('div', 'adm-acct'), pk = a.passkeys | 0;
+    row.append(el('b', '', a.name + ' ✓' + (a.admin ? ' (admin)' : '')), el('span', 'hint' + (pk ? '' : ' adm-warn'), '#' + a.uid + ' · ' + (pk ? pk + (pk === 1 ? ' passkey' : ' passkeys') : 'no passkey') + ' · ' + (a.games | 0) + ' games · best ' + (a.best | 0).toLocaleString() + ' · seen ' + new Date(a.lastLogin).toLocaleDateString()));
     const b = el('button', 'btn', 'Rename'); b.type = 'button';
     b.addEventListener('click', async () => {
       const name = prompt('New name for ' + a.name + ':', a.name); if (!name || name === a.name) return;
       try { state = (await api('api/admin/rename', { uid: a.uid, name })).state; render(); } catch (e) { alert(e.message); }
     });
-    row.append(b); al.append(row);
+    const l = el('button', 'btn', 'Sign-in link'); l.type = 'button';
+    l.title = 'A one-time link that signs into this account, so its owner can add a passkey (lost device, or an account from before passkeys)';
+    l.addEventListener('click', async () => {
+      if (!confirm('Make a one-time sign-in link for ' + a.name + '? Anyone who opens it gets into that account, so only send it to them. Any older link for this account stops working.')) return;
+      try {
+        const r = await api('api/admin/link', { uid: a.uid }), url = new URL('./' + r.path, location.href).href;
+        let copied = false; try { await navigator.clipboard.writeText(url); copied = true; } catch (e) { /* not allowed here */ }
+        prompt((copied ? 'Copied. ' : '') + 'Send this to ' + r.name + '. It works once, within ' + r.hours + ' hours, and they should add a passkey straight after:', url);
+      } catch (e) { alert(e.message); }
+    });
+    const acts = el('div', 'adm-acts'); acts.append(b, l);
+    row.append(acts); al.append(row);
   }
   // reserved
   const rl = $('reserved'); rl.textContent = '';
@@ -104,7 +115,13 @@ for (const b of document.querySelectorAll('[data-reset]')) b.addEventListener('c
   try { state = (await api('api/admin/reset', { which })).state; msg('resetMsg', 'Done: ' + label + ' cleared.'); } catch (err) { msg('resetMsg', err.message, true); }
 });
 
-fetch('api/me', { cache: 'no-store' }).then(r => r.json()).then(m => { if (m.user) $('who').textContent = 'Logged in as ' + m.user.name; }).catch(() => {});
+$('gateLogin').addEventListener('click', async () => {
+  $('gateLogin').disabled = true; msg('gateErr', 'Pick your passkey…');
+  try { const r = await Passkey.signIn(); msg('gateErr', ''); $('who').textContent = 'Signed in as ' + r.user.name; await load(); }
+  catch (e) { msg('gateErr', Passkey.errorText(e), true); }
+  finally { $('gateLogin').disabled = false; }
+});
+fetch('api/me', { cache: 'no-store' }).then(r => r.json()).then(m => { if (m.user) $('who').textContent = 'Signed in as ' + m.user.name; }).catch(() => {});
 load();
 setInterval(() => { if (!editing && !document.hidden) load(); }, 4000);
 })();
